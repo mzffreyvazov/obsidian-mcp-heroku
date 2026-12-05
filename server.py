@@ -171,6 +171,86 @@ def _normalize_letterboxd_url(slug_or_url: str) -> str:
         slug = slug[len("film/"):]
     return f"https://letterboxd.com/film/{slug}/"
 
+_WIKILINK_RE = re.compile(r"\[\[([^\[\]\|#]+)((?:#[^\[\]\|]+)?(?:\|[^\[\]]+)?)?\]\]")
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp_", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.replace(tmp_name, target)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+
+
+@mcp.tool()
+def rename_note(
+    old_path: str,
+    new_path: str,
+    update_links: bool = True,
+    overwrite: bool = False,
+) -> dict:
+    """Atomically rename or move a Markdown note and update incoming [[wikilinks]] across the vault.
+    Pass vault-relative paths (e.g., old_path='Movies/Old.md', new_path='Movies/New.md').
+    """
+    if not old_path.endswith(".md"):
+        old_path = f"{old_path}.md"
+    if not new_path.endswith(".md"):
+        new_path = f"{new_path}.md"
+
+    src = _safe_path(old_path)
+    dst = _safe_path(new_path)
+
+    if not src.is_file():
+        raise FileNotFoundError(f"Source note not found: {old_path}")
+    if src == dst:
+        return {"renamed": False, "reason": "Source and destination paths are identical."}
+    if dst.exists() and not overwrite:
+        raise FileExistsError(f"Destination already exists and overwrite=False: {new_path}")
+
+    old_stem = src.stem
+    new_stem = dst.stem
+    old_rel_no_ext = src.relative_to(VAULT_PATH).with_suffix("").as_posix()
+    new_rel_no_ext = dst.relative_to(VAULT_PATH).with_suffix("").as_posix()
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
+
+    updated_files = []
+    if update_links and (old_stem.lower() != new_stem.lower() or old_rel_no_ext.lower() != new_rel_no_ext.lower()):
+        def _replace_link(match: re.Match) -> str:
+            raw_target = match.group(1)
+            suffix = match.group(2) or ""
+            stripped = raw_target.strip()
+            if stripped.lower() == old_rel_no_ext.lower():
+                return f"[[{new_rel_no_ext}{suffix}]]"
+            if stripped.lower() == old_stem.lower() and old_stem.lower() != new_stem.lower():
+                return f"[[{new_stem}{suffix}]]"
+            return match.group(0)
+
+        for root, dirs, files in os.walk(VAULT_PATH):
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".tmp_")]
+            for f in files:
+                if not f.endswith(".md"):
+                    continue
+                note_file = Path(root) / f
+                original = note_file.read_text(encoding="utf-8", errors="ignore")
+                modified = _WIKILINK_RE.sub(_replace_link, original)
+                if modified != original:
+                    _atomic_write_text(note_file, modified)
+                    updated_files.append(note_file.relative_to(VAULT_PATH).as_posix())
+
+    return {
+        "renamed": True,
+        "from": old_rel_no_ext + ".md",
+        "to": new_rel_no_ext + ".md",
+        "updated_links_in": updated_files,
+    }
+
 
 @mcp.tool()
 def get_letterboxd_metadata(slug_or_url: str) -> dict:
