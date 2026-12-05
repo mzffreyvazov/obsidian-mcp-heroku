@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 RUN npm install -g obsidian-headless \
-  && uv pip install --system --break-system-packages "mcp[cli]" uvicorn
+  && uv pip install --system --break-system-packages "mcp[cli]<2" uvicorn
 
 COPY server.py /usr/local/bin/server.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
