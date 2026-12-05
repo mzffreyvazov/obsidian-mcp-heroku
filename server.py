@@ -6,6 +6,7 @@ from mcp.server.fastmcp import FastMCP
 
 VAULT_PATH = Path(os.environ.get("VAULT_PATH", "/tmp/vault")).resolve()
 MCP_TOKEN = os.environ.get("VAULT_MCP_TOKEN", "").strip()
+IGNORED_DIRS = {".obsidian", ".git", ".trash"}
 
 try:
     from mcp.server.transport_security import TransportSecuritySettings
@@ -29,13 +30,13 @@ def _safe_path(rel_path: str) -> Path:
 
 @mcp.tool()
 def list_files(folder: str = "") -> list[str]:
-    """List Markdown files in the vault or inside a specific subfolder (e.g., 'skills' or 'Media/Movies')."""
+    """List Markdown files in the vault or inside a specific subfolder (e.g., '.github/skills' or '2 - Media & Entertainment')."""
     base = _safe_path(folder) if folder.strip() else VAULT_PATH
     if not base.exists():
         return []
     results = []
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".tmp_")]
         for f in sorted(files):
             if f.endswith(".md"):
                 full = Path(root) / f
@@ -95,7 +96,7 @@ def search_notes(query: str, folder: str = "") -> list[dict]:
         return []
     matches = []
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".tmp_")]
         for f in sorted(files):
             if not f.endswith(".md"):
                 continue
