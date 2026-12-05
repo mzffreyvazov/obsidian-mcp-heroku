@@ -14,7 +14,6 @@ fi
 ob sync-setup "${SETUP_ARGS[@]}"
 
 ob sync-config --path "$VAULT_PATH" --configs "" --conflict-strategy merge
-ob sync --path "$VAULT_PATH"
 
 (
   ob sync --path "$VAULT_PATH" --continuous
