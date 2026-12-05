@@ -251,6 +251,240 @@ def rename_note(
         "updated_links_in": updated_files,
     }
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _find_section_bounds(lines: list[str], target_heading: str) -> tuple[int, int, int] | None:
+    """Return (heading_line_idx, section_end_idx, heading_level) for the first matching heading."""
+    cleaned = target_heading.strip()
+    explicit_match = _HEADING_RE.match(cleaned)
+    wanted_level = len(explicit_match.group(1)) if explicit_match else None
+    wanted_text = (explicit_match.group(2) if explicit_match else cleaned).strip().lower()
+
+    in_frontmatter = len(lines) > 0 and lines[0].strip() == "---"
+    in_fence = False
+    fence_char = ""
+    found_idx = None
+    found_level = 0
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if idx == 0 and in_frontmatter:
+            continue
+        if in_frontmatter:
+            if stripped == "---":
+                in_frontmatter = False
+            continue
+
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match:
+            marker = fence_match.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = marker
+            elif marker == fence_char:
+                in_fence = False
+            continue
+
+        if in_fence:
+            continue
+
+        h_match = _HEADING_RE.match(line)
+        if not h_match:
+            continue
+
+        level = len(h_match.group(1))
+        text = h_match.group(2).strip().lower()
+
+        if found_idx is None:
+            if text == wanted_text and (wanted_level is None or level == wanted_level):
+                found_idx = idx
+                found_level = level
+        else:
+            if level <= found_level:
+                return found_idx, idx, found_level
+
+    if found_idx is not None:
+        return found_idx, len(lines), found_level
+    return None
+
+
+@mcp.tool()
+def patch_note_section(
+    path: str,
+    heading: str,
+    content: str,
+    mode: str = "append",
+    create_if_missing: bool = True,
+) -> dict:
+    """Append, prepend, or replace content under a specific Markdown heading without rewriting the whole note.
+    Pass `path` (e.g., '2 - Media & Resources/Movies/28 Days Later (2002).md'), `heading` (e.g., 'Notes' or '## Notes'),
+    `content`, and `mode` ('append', 'prepend', or 'replace').
+    """
+    if not path.endswith(".md"):
+        path = f"{path}.md"
+    target = _safe_path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Note not found: {path}")
+
+    norm_mode = mode.strip().lower()
+    if norm_mode not in {"append", "prepend", "replace"}:
+        raise ValueError("mode must be one of: 'append', 'prepend', or 'replace'.")
+
+    raw_text = target.read_text(encoding="utf-8")
+    lines = raw_text.splitlines()
+    patch_lines = content.strip("\n").splitlines()
+    bounds = _find_section_bounds(lines, heading)
+
+    if bounds is None:
+        if not create_if_missing:
+            raise ValueError(f"Heading '{heading}' not found in {path}")
+        clean_heading = heading.strip()
+        if not _HEADING_RE.match(clean_heading):
+            clean_heading = f"## {clean_heading}"
+        new_lines = list(lines)
+        if new_lines and new_lines[-1].strip() != "":
+            new_lines.append("")
+        new_lines.append(clean_heading)
+        new_lines.extend(patch_lines)
+        _atomic_write_text(target, "\n".join(new_lines) + "\n")
+        return {
+            "updated": True,
+            "path": target.relative_to(VAULT_PATH).as_posix(),
+            "heading": clean_heading,
+            "action": "created_section",
+        }
+
+    h_idx, end_idx, _ = bounds
+    body_lines = lines[h_idx + 1 : end_idx]
+
+    # Trim leading/trailing blank lines inside the existing section body for clean spacing
+    while body_lines and body_lines[0].strip() == "":
+        body_lines.pop(0)
+    trailing_blanks = []
+    while body_lines and body_lines[-1].strip() == "":
+        trailing_blanks.append(body_lines.pop())
+
+    if norm_mode == "replace":
+        updated_body = patch_lines
+    elif norm_mode == "prepend":
+        updated_body = patch_lines + ([""] if body_lines and patch_lines else []) + body_lines
+    else:  # append
+        updated_body = body_lines + ([""] if body_lines and patch_lines else []) + patch_lines
+
+    rebuilt = lines[: h_idx + 1] + updated_body
+    if end_idx < len(lines):
+        rebuilt.append("")
+        rebuilt.extend(lines[end_idx:])
+    elif trailing_blanks:
+        rebuilt.extend(trailing_blanks)
+
+    _atomic_write_text(target, "\n".join(rebuilt).rstrip("\n") + "\n")
+    return {
+        "updated": True,
+        "path": target.relative_to(VAULT_PATH).as_posix(),
+        "heading": lines[h_idx].strip(),
+        "action": norm_mode,
+    }
+
+
+@mcp.tool()
+def get_backlinks(path_or_title: str, include_unlinked: bool = False) -> dict:
+    """Find all notes in the vault that link to a given note via [[wikilinks]].
+    Pass either a vault-relative path or a note title (e.g., '28 Days Later (2002)').
+    Set `include_unlinked=True` to also scan for plain-text mentions not wrapped in [[brackets]].
+    """
+    query = path_or_title.strip()
+    if not query:
+        raise ValueError("path_or_title cannot be empty.")
+
+    target_file: Path | None = None
+    candidate_rel = query if query.endswith(".md") else f"{query}.md"
+    try:
+        candidate = _safe_path(candidate_rel)
+        if candidate.is_file():
+            target_file = candidate
+    except ValueError:
+        pass
+
+    if target_file is None:
+        wanted_stem = Path(query).stem.lower()
+        for root, dirs, files in os.walk(VAULT_PATH):
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".tmp_")]
+            for f in sorted(files):
+                if f.endswith(".md") and Path(f).stem.lower() == wanted_stem:
+                    target_file = Path(root) / f
+                    break
+            if target_file is not None:
+                break
+
+    if target_file is not None:
+        target_stem = target_file.stem
+        target_rel_no_ext = target_file.relative_to(VAULT_PATH).with_suffix("").as_posix()
+        resolved_path = target_file.relative_to(VAULT_PATH).as_posix()
+    else:
+        target_stem = Path(query).stem
+        target_rel_no_ext = query[:-3] if query.endswith(".md") else query
+        resolved_path = ""
+
+    unlinked_re = (
+        re.compile(rf"(?<!\[)\b{re.escape(target_stem)}\b(?!\])", re.IGNORECASE)
+        if include_unlinked and len(target_stem) >= 3
+        else None
+    )
+
+    backlinks = []
+    unlinked_mentions = []
+
+    for root, dirs, files in os.walk(VAULT_PATH):
+        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".tmp_")]
+        for f in sorted(files):
+            if not f.endswith(".md"):
+                continue
+            note_file = Path(root) / f
+            if target_file is not None and note_file == target_file:
+                continue
+
+            rel_path = note_file.relative_to(VAULT_PATH).as_posix()
+            text = note_file.read_text(encoding="utf-8", errors="ignore")
+
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                matched_this_line = False
+                for m in _WIKILINK_RE.finditer(line):
+                    link_target = m.group(1).strip()
+                    if (
+                        link_target.lower() == target_stem.lower()
+                        or link_target.lower() == target_rel_no_ext.lower()
+                    ):
+                        backlinks.append({
+                            "source": rel_path,
+                            "line": line_no,
+                            "link": m.group(0),
+                            "snippet": line.strip()[:200],
+                        })
+                        matched_this_line = True
+
+                if unlinked_re and not matched_this_line:
+                    # Strip existing [[...]] spans before checking for plain-text mentions
+                    plain_line = _WIKILINK_RE.sub("", line)
+                    if unlinked_re.search(plain_line):
+                        unlinked_mentions.append({
+                            "source": rel_path,
+                            "line": line_no,
+                            "snippet": line.strip()[:200],
+                        })
+
+    result = {
+        "target": resolved_path or target_stem,
+        "backlink_count": len(backlinks),
+        "backlinks": backlinks,
+    }
+    if include_unlinked:
+        result["unlinked_count"] = len(unlinked_mentions)
+        result["unlinked_mentions"] = unlinked_mentions
+    return result
+
 
 @mcp.tool()
 def get_letterboxd_metadata(slug_or_url: str) -> dict:
