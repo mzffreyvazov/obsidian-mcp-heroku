@@ -22,6 +22,4 @@ ob sync --path "$VAULT_PATH"
   kill -TERM $$
 ) &
 
-export VAULT_MCP_HOST="0.0.0.0"
-export VAULT_MCP_PORT="${PORT:-8420}"
-exec obsidian-web-mcp
+exec python3 /usr/local/bin/server.py
