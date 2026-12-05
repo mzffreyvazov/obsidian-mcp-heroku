@@ -1,20 +1,35 @@
+import html
+import json
 import os
+import re
+import subprocess
 import tempfile
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 
 VAULT_PATH = Path(os.environ.get("VAULT_PATH", "/tmp/vault")).resolve()
 MCP_TOKEN = os.environ.get("VAULT_MCP_TOKEN", "").strip()
 IGNORED_DIRS = {".obsidian", ".git", ".trash"}
-SKILL_DIRS = [".github/skills", "skills", "_skills"]
+SKILL_DIRS = ["skills", ".github/skills", "_skills"]
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
 
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's personal Obsidian vault. "
     "MANDATORY WORKFLOW: Whenever the user asks to add, create, update, or organize notes "
     "(such as movies, people, or full notes), you MUST call `get_vault_skills` first before "
-    "calling `write_note` or `append_note`. Follow the matching skill's exact folder path, "
-    "filename format, and YAML frontmatter template."
+    "calling `write_note` or `append_note`. Follow `OBSIDIAN.md` and the matching skill's exact "
+    "folder path, filename format, and YAML frontmatter template. "
+    "When creating or updating a movie note, ALWAYS call `get_letterboxd_metadata` with the film's "
+    "Letterboxd slug or URL to obtain the exact JSON-LD `cover` URL and page metadata."
 )
 
 try:
@@ -38,9 +53,237 @@ def _safe_path(rel_path: str) -> Path:
     return target
 
 
+class _LetterboxdParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_jsonld = False
+        self.jsonld_buf = []
+        self.jsonld_scripts = []
+        self.meta = {}
+
+        self.in_genres_panel = False
+        self.genres_panel_depth = 0
+        self.seen_first_sluglist = False
+        self.in_first_sluglist = False
+        self.sluglist_depth = 0
+        self.in_genre_link = False
+        self.genre_buf = []
+        self.genres = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if t == "script" and attr_map.get("type", "").lower() == "application/ld+json":
+            self.in_jsonld = True
+            self.jsonld_buf = []
+            return
+
+        if t == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or "").strip().lower()
+            content = attr_map.get("content", "")
+            if key and content and key not in self.meta:
+                self.meta[key] = html.unescape(content).strip()
+            return
+
+        if t == "div":
+            if not self.in_genres_panel and attr_map.get("id") == "tab-panel-genres":
+                self.in_genres_panel = True
+                self.genres_panel_depth = 1
+                return
+            if self.in_genres_panel:
+                self.genres_panel_depth += 1
+                classes = attr_map.get("class", "").split()
+                if not self.seen_first_sluglist and "text-sluglist" in classes:
+                    self.seen_first_sluglist = True
+                    self.in_first_sluglist = True
+                    self.sluglist_depth = 1
+                elif self.in_first_sluglist:
+                    self.sluglist_depth += 1
+
+        if t == "a" and self.in_first_sluglist:
+            self.in_genre_link = True
+            self.genre_buf = []
+
+    def handle_data(self, data):
+        if self.in_jsonld:
+            self.jsonld_buf.append(data)
+        if self.in_genre_link:
+            self.genre_buf.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "script" and self.in_jsonld:
+            self.jsonld_scripts.append("".join(self.jsonld_buf))
+            self.in_jsonld = False
+            return
+
+        if t == "a" and self.in_genre_link:
+            genre = html.unescape("".join(self.genre_buf)).strip().lower()
+            if genre:
+                if genre == "science fiction":
+                    genre = "sci-fi"
+                if genre not in self.genres:
+                    self.genres.append(genre)
+            self.in_genre_link = False
+
+        if t == "div" and self.in_genres_panel:
+            if self.in_first_sluglist:
+                self.sluglist_depth -= 1
+                if self.sluglist_depth <= 0:
+                    self.in_first_sluglist = False
+            self.genres_panel_depth -= 1
+            if self.genres_panel_depth <= 0:
+                self.in_genres_panel = False
+
+
+def _fetch_letterboxd_html(url: str) -> str:
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        req = Request(url, headers=headers)
+        with urlopen(req, timeout=25) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except HTTPError as exc:
+        if exc.code not in (403, 503):
+            raise
+        # Fallback to system curl if Cloudflare challenges Python's TLS signature
+        res = subprocess.run(
+            ["curl", "-fsSL", "-A", BROWSER_UA, "-H", "Accept-Language: en-US,en;q=0.9", url],
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=True,
+        )
+        return res.stdout
+
+
+def _normalize_letterboxd_url(slug_or_url: str) -> str:
+    raw = slug_or_url.strip()
+    if raw.startswith("http://") or raw.startswith("https://"):
+        cleaned = raw.split("?")[0].split("#")[0].rstrip("/") + "/"
+        return cleaned.replace("http://", "https://", 1)
+    slug = raw.strip("/").lower()
+    if slug.startswith("film/"):
+        slug = slug[len("film/"):]
+    return f"https://letterboxd.com/film/{slug}/"
+
+
+@mcp.tool()
+def get_letterboxd_metadata(slug_or_url: str) -> dict:
+    """Fetch exact movie metadata and JSON-LD poster URL from a Letterboxd film page.
+    Pass either a Letterboxd slug (e.g., '28-days-later' or 'dune-part-two') or full film URL.
+    """
+    url = _normalize_letterboxd_url(slug_or_url)
+    try:
+        page_html = _fetch_letterboxd_html(url)
+    except Exception as exc:
+        return {
+            "url": url,
+            "error": f"Failed to fetch Letterboxd page: {exc}",
+            "cover": "",
+        }
+
+    parser = _LetterboxdParser()
+    parser.feed(page_html)
+
+    film_obj = {}
+    cover_url = ""
+    for script in parser.jsonld_scripts:
+        json_text = re.sub(r"/\*.*?\*/", "", script, flags=re.S).strip()
+        if not json_text:
+            continue
+        try:
+            data = json.loads(json_text)
+        except json.JSONDecodeError:
+            continue
+        objects = data if isinstance(data, list) else [data]
+        for obj in objects:
+            if not isinstance(obj, dict):
+                continue
+            if url in (obj.get("url"), obj.get("@id")) or obj.get("@type") == "Movie":
+                film_obj = obj
+                if obj.get("image"):
+                    cover_url = str(obj["image"]).strip()
+                    break
+        if cover_url:
+            break
+
+    # Title and 4-digit release year
+    raw_title = html.unescape(str(film_obj.get("name", ""))).strip()
+    year = ""
+    released = film_obj.get("releasedEvent")
+    if isinstance(released, list) and released and isinstance(released[0], dict):
+        year = str(released[0].get("startDate", ""))[:4]
+    elif isinstance(released, dict):
+        year = str(released.get("startDate", ""))[:4]
+    if not year and film_obj.get("datePublished"):
+        year = str(film_obj["datePublished"])[:4]
+
+    og_title = parser.meta.get("og:title", "")
+    year_match = re.search(r"\((\d{4})\)\s*$", og_title)
+    if year_match:
+        if not year:
+            year = year_match.group(1)
+        if not raw_title:
+            raw_title = og_title[:year_match.start()].strip()
+    elif og_title and not raw_title:
+        raw_title = og_title
+
+    # Director from twitter:data1 (with JSON-LD fallback)
+    director = parser.meta.get("twitter:data1", "")
+    if not director and isinstance(film_obj.get("director"), list):
+        names = [d.get("name", "").strip() for d in film_obj["director"] if isinstance(d, dict) and d.get("name")]
+        director = ", ".join(names)
+
+    # Plot from og:description with ': ' sanitized to ' - '
+    raw_plot = parser.meta.get("og:description", "")
+    sanitized_plot = raw_plot.replace(": ", " - ")
+
+    # Runtime in minutes -> 'Xh Ym'
+    duration = ""
+    unescaped_page = html.unescape(page_html)
+    runtime_match = re.search(r"(\d+)\s*mins?\b", unescaped_page)
+    if runtime_match:
+        total_mins = int(runtime_match.group(1))
+        duration = f"{total_mins // 60}h {total_mins % 60}m"
+
+    # Genres from #tab-panel-genres .text-sluglist:first-of-type a (with JSON-LD fallback)
+    genres = parser.genres
+    if not genres and isinstance(film_obj.get("genre"), list):
+        genres = [
+            "sci-fi" if str(g).strip().lower() == "science fiction" else str(g).strip().lower()
+            for g in film_obj["genre"]
+            if str(g).strip()
+        ]
+
+    sanitized_title = re.sub(r'[\\/:*?"<>|]', "", raw_title).strip()
+    note_title = f"{raw_title} ({year})" if raw_title and year else raw_title
+    note_filename = f"{sanitized_title} ({year}).md" if sanitized_title and year else ""
+
+    result = {
+        "url": url,
+        "title": note_title,
+        "raw_title": raw_title,
+        "year": year,
+        "suggested_filename": note_filename,
+        "director": director,
+        "plot": sanitized_plot,
+        "cover": cover_url,
+        "duration": duration,
+        "genres": genres,
+    }
+    if not cover_url:
+        result["cover_note"] = "Poster URL unavailable in Letterboxd JSON-LD; leave cover blank."
+    return result
+
+
 @mcp.tool()
 def get_vault_skills() -> dict:
-    """Fetch all available vault skills and their full instructions/templates.
+    """Fetch workspace guidelines (OBSIDIAN.md) and all available vault skills from skills/.
     ALWAYS call this tool first before creating or modifying any note in the vault.
     """
     found_skills = []
@@ -61,17 +304,15 @@ def get_vault_skills() -> dict:
                 "instructions": skill_file.read_text(encoding="utf-8"),
             })
 
-    if not found_skills:
-        return {
-            "skills": [],
-            "note": (
-                "No skill files were found in .github/skills or skills/. "
-                "Note that Official Obsidian Sync skips dot-folders like .github, "
-                "so mirror your skills into a visible 'skills/' folder in your vault."
-            ),
-        }
+    guidelines = ""
+    obsidian_md = VAULT_PATH / "OBSIDIAN.md"
+    if obsidian_md.is_file():
+        guidelines = obsidian_md.read_text(encoding="utf-8")
 
-    return {"skills": found_skills}
+    return {
+        "workspace_guidelines": guidelines,
+        "skills": found_skills,
+    }
 
 
 @mcp.tool()
