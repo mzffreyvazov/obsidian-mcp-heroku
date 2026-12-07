@@ -10,6 +10,9 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from typing import Any
+from urllib.parse import urlparse
+
 
 VAULT_PATH = Path(os.environ.get("VAULT_PATH", "/tmp/vault")).resolve()
 MCP_TOKEN = os.environ.get("VAULT_MCP_TOKEN", "").strip()
@@ -22,14 +25,19 @@ BROWSER_UA = (
     "Chrome/120.0.0.0 Safari/537.36"
 )
 
+SERIALIZD_API_BASE = "https://serializd.onrender.com/api/show/"
+SERIALIZD_HOSTS = {"serializd.com", "www.serializd.com"}
+
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's personal Obsidian vault. "
     "MANDATORY WORKFLOW: Whenever the user asks to add, create, update, or organize notes "
-    "(such as movies, people, or full notes), you MUST call `get_vault_skills` first before "
+    "(such as movies, TV series, people, or full notes), you MUST call `get_vault_skills` first before "
     "calling `write_note` or `append_note`. Follow `OBSIDIAN.md` and the matching skill's exact "
     "folder path, filename format, and YAML frontmatter template. "
     "When creating or updating a movie note, ALWAYS call `get_letterboxd_metadata` with the film's "
-    "Letterboxd slug or URL to obtain the exact JSON-LD `cover` URL and page metadata."
+    "Letterboxd slug or URL to obtain the exact JSON-LD `cover` URL and page metadata. "
+    "When creating or updating a TV series note, ALWAYS call `get_serializd_metadata` with the "
+    "canonical Serializd show URL (https://www.serializd.com/show/<slug>-<id>) to obtain normalized show metadata."
 )
 
 try:
@@ -186,6 +194,147 @@ def _atomic_write_text(target: Path, content: str) -> None:
             os.remove(tmp_name)
         raise
 
+def _show_id_from_url(show_url: str) -> int:
+    parsed = urlparse(show_url.strip())
+    if parsed.scheme != "https" or parsed.hostname not in SERIALIZD_HOSTS:
+        raise ValueError("Provide an https://www.serializd.com/show/... URL.")
+
+    match = re.fullmatch(r"/show/[^/]+-(\d+)/?", parsed.path)
+    if match is None:
+        raise ValueError("The URL must be a Serializd show page with a numeric show ID.")
+    return int(match.group(1))
+
+
+def _sz_text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _sz_count(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _sz_genres(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+
+    result = []
+    for genre in value:
+        if not isinstance(genre, dict):
+            continue
+        name = _sz_text(genre.get("name")).lower()
+        if name in {"science fiction", "sci-fi & fantasy"}:
+            name = "sci-fi"
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
+def _sz_show_status(value: str) -> str:
+    normalized = value.casefold()
+    if normalized in {"running", "returning series"}:
+        return "running"
+    if normalized in {"ended", "canceled", "cancelled"}:
+        return "ended"
+    return ""
+
+
+def _sz_names(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    names = []
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            names.append(item.strip())
+        elif isinstance(item, dict):
+            n = _sz_text(item.get("name"))
+            if n:
+                names.append(n)
+    return names
+
+
+@mcp.tool()
+def get_serializd_metadata(show_url: str) -> dict[str, Any]:
+    """Fetch and normalize public TV series metadata from a canonical Serializd show URL.
+    Pass a URL formatted as 'https://www.serializd.com/show/<slug>-<id>'.
+    """
+    clean_url = show_url.strip().split("?")[0].split("#")[0]
+    show_id = _show_id_from_url(clean_url)
+
+    request = Request(
+        SERIALIZD_API_BASE + str(show_id),
+        headers={
+            "Origin": "https://www.serializd.com",
+            "Referer": "https://www.serializd.com/",
+            "User-Agent": BROWSER_UA,
+            "X-Requested-With": "serializd_vercel",
+        },
+    )
+    with urlopen(request, timeout=30) as response:
+        show = json.loads(response.read().decode("utf-8"))
+
+    if not isinstance(show, dict) or not isinstance(show.get("name"), str):
+        raise ValueError("Serializd returned an unexpected show-data response.")
+
+    name = _sz_text(show.get("name"))
+    premiere = _sz_text(show.get("premiereDate"))
+    year_match = re.match(r"\d{4}", premiere)
+    year = year_match.group(0) if year_match else ""
+    title = f"{name} (TV Series {year})" if year else f"{name} (TV Series)"
+
+    sanitized_name = re.sub(r'[\\/:*?"<>|]', "", name).strip()
+    suggested_filename = (
+        f"{sanitized_name} (TV Series {year}).md" if year else f"{sanitized_name} (TV Series).md"
+    )
+
+    tagline = _sz_text(show.get("tagline"))
+    summary = _sz_text(show.get("summary"))
+    raw_plot = f"{tagline}.. {summary}" if tagline and summary else tagline or summary
+    sanitized_plot = raw_plot.replace(": ", " - ")
+
+    # Extract optional creator/actor lists if returned by the endpoint
+    creators = _sz_names(show.get("creators") or show.get("createdBy"))
+    creator = ", ".join(creators) if creators else _sz_text(show.get("creator"))
+    actors = _sz_names(show.get("actors") or show.get("cast"))
+
+    # Only accept an explicit portrait poster URL (never bannerImage/backdrop)
+    cover = ""
+    for key in ("posterImage", "poster_image", "poster"):
+        candidate = _sz_text(show.get(key))
+        if candidate.startswith("http://") or candidate.startswith("https://"):
+            cover = candidate
+            break
+
+    result: dict[str, Any] = {
+        "title": title,
+        "raw_name": name,
+        "year": year,
+        "suggested_filename": suggested_filename,
+        "type": "tv-series",
+        "creator": creator,
+        "actors": actors,
+        "premiere": premiere,
+        "last-aired": _sz_text(show.get("lastAirDate")),
+        "url": clean_url,
+        "plot": sanitized_plot,
+        "cover": cover,
+        "seasons": _sz_count(show.get("numSeasons")),
+        "watched-seasons": "",
+        "episodes": _sz_count(show.get("numEpisodes")),
+        "genres": _sz_genres(show.get("genres")),
+        "status": "to-watch",
+        "show-status": _sz_show_status(_sz_text(show.get("status"))),
+        "rating": "",
+        "tags": [],
+        "last-watched": "",
+        "topics": [],
+        "adapted-from": "",
+        "moc-link": "[[Movies & TV Series.base]]",
+    }
+    if not cover:
+        result["cover_note"] = "No portrait poster URL returned by Serializd; leave cover blank."
+    return result
 
 @mcp.tool()
 def rename_note(
