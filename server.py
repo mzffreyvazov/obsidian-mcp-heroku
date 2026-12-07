@@ -27,6 +27,7 @@ BROWSER_UA = (
 
 SERIALIZD_API_BASE = "https://serializd.onrender.com/api/show/"
 SERIALIZD_HOSTS = {"serializd.com", "www.serializd.com"}
+SERIALIZD_IMAGE_BASE = "https://serializd-tmdb-images.b-cdn.net/t/p/w500/"
 
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's personal Obsidian vault. "
@@ -194,6 +195,23 @@ def _atomic_write_text(target: Path, content: str) -> None:
             os.remove(tmp_name)
         raise
 
+
+def _serializd_cover_url(show: dict[str, Any]) -> str:
+    image = (
+        _sz_text(show.get("posterPath"))
+        or _sz_text(show.get("poster_path"))
+        # Uncomment below only if you want wide landscape banners as a fallback:
+        # or _sz_text(show.get("bannerImage"))
+    )
+    if not image:
+        return ""
+    if image.startswith(("https://", "http://")):
+        return image
+    if image.startswith("/"):
+        return SERIALIZD_IMAGE_BASE + image.lstrip("/")
+    return ""
+
+
 def _show_id_from_url(show_url: str) -> int:
     parsed = urlparse(show_url.strip())
     if parsed.scheme != "https" or parsed.hostname not in SERIALIZD_HOSTS:
@@ -299,7 +317,7 @@ def get_serializd_metadata(show_url: str) -> dict[str, Any]:
     actors = _sz_names(show.get("actors") or show.get("cast"))
 
     # Only accept an explicit portrait poster URL (never bannerImage/backdrop)
-    cover = ""
+    cover = _serializd_cover_url(show)
     for key in ("posterImage", "poster_image", "poster"):
         candidate = _sz_text(show.get(key))
         if candidate.startswith("http://") or candidate.startswith("https://"):
