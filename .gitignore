@@ -1,1 +1,9 @@
 other/
+
+ Python build & cache artifacts
+*.egg-info/
+__pycache__/
+*.py[cod]
+build/
+dist/
+.venv/

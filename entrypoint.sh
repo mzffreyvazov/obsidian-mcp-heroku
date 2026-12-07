@@ -21,4 +21,4 @@ ob sync-config --path "$VAULT_PATH" --configs "" --conflict-strategy merge
   kill -TERM $$
 ) &
 
-exec python3 /usr/local/bin/server.py
+exec python3 -m obsidian_mcp
